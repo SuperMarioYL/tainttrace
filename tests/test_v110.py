@@ -24,15 +24,20 @@ Covers:
     a zero-action trace as ``is_clean`` with a "0 of 0 actions tainted" headline
     even though the CLI rejected it, so library/CI consumers saw a crashed run
     as clean.
+  - fix-surrogate-label-report-crash (MEDIUM): a lone surrogate in a recorded
+    label reason crashed ``report --json`` (zero bytes, exit 1) and text
+    rendering with an uncaught ``UnicodeEncodeError``.
 """
 
 from __future__ import annotations
 
 import json
 import os
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from tainttrace import (
@@ -48,7 +53,7 @@ from tainttrace import (
     tracked,
     use_recorder,
 )
-from tainttrace.cli import app
+from tainttrace.cli import app, render_report
 from tainttrace.tracker import (
     _labels_from_json,
     call_from_json,
@@ -707,3 +712,81 @@ def test_tainted_trace_library_report_is_not_clean(tmp_path: Path):
 
     result = runner.invoke(app, ["report", "--trace", str(trace)])
     assert result.exit_code == 1, result.output
+
+
+def test_empty_trace_render_report_omits_green_no_quarantine_line(tmp_path: Path):
+    """render_report returns early on a zero-action report: no green
+    "nothing to quarantine" line under the "No recorded actions" headline."""
+    trace = tmp_path / "empty.jsonl"
+    trace.write_text("", encoding="utf-8")
+
+    buf = StringIO()
+    render_report(load_report(trace), target=Console(file=buf, width=100))
+    output = buf.getvalue()
+    assert "No recorded actions" in output
+    assert "No side-effecting action was tainted" not in output
+    assert "All clear" not in output
+
+
+# --------------------------------------------------------------------------- #
+# fix-surrogate-label-report-crash
+# --------------------------------------------------------------------------- #
+
+
+def _record_surrogate_label_trace(trace: Path, reason: str) -> None:
+    tracker = Tracker(path=trace)
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    tracker.activate()
+    try:
+        write_file(
+            "notes.md", taint_source("poisoned", source_id="web:x", reason=reason)
+        )
+    finally:
+        tracker.deactivate()
+
+
+def test_surrogate_label_renders_cleanly_in_json_and_text(tmp_path: Path):
+    """A lone surrogate in a label reason must not crash either render path."""
+    trace = tmp_path / "run.jsonl"
+    bad = b"bad \xff".decode("utf-8", "surrogateescape")
+    _record_surrogate_label_trace(trace, bad)
+
+    # The persisted trace stays valid UTF-8 JSONL and round-trips unchanged.
+    raw = trace.read_bytes()
+    row = json.loads(raw.decode("utf-8").splitlines()[0])
+    assert row["in_labels"][0]["reason"] == bad
+
+    json_result = runner.invoke(app, ["report", "--trace", str(trace), "--json"])
+    assert json_result.exit_code == 0, json_result.output
+    assert "traceback" not in json_result.output.lower()
+    data = json.loads(json_result.stdout)
+    assert data["quarantine_count"] == 1
+    assert data["quarantine"][0]["id"] == "write_file-1"
+
+    text_result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert text_result.exit_code == 1, text_result.output
+    assert "Quarantine list" in text_result.output
+    assert "write_file-1" in text_result.output
+    assert "UnicodeEncodeError" not in text_result.output
+    assert "traceback" not in text_result.output.lower()
+
+
+def test_plain_label_reason_output_is_unchanged(tmp_path: Path):
+    """Control: a normal reason renders the same JSON shape/values and table."""
+    trace = tmp_path / "run.jsonl"
+    _record_surrogate_label_trace(trace, "bad x")
+
+    json_result = runner.invoke(app, ["report", "--trace", str(trace), "--json"])
+    assert json_result.exit_code == 0, json_result.output
+    data = json.loads(json_result.stdout)
+    assert data["quarantine_count"] == 1
+    assert data["quarantine"][0]["reasons"] == ["bad x"]
+
+    text_result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert text_result.exit_code == 1, text_result.output
+    assert "write_file-1" in text_result.output
+    assert "bad x" in text_result.output

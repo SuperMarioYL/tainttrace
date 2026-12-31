@@ -47,6 +47,22 @@ err_console = Console(stderr=True)
 # --------------------------------------------------------------------------- #
 
 
+def _safe_text(value: str) -> str:
+    """Return ``value`` encodable as UTF-8, escaping lone surrogates.
+
+    ``Tracker.record`` escapes a lone surrogate in the persisted JSONL as
+    ``\\udcff`` so the trace row stays valid UTF-8; ``json.loads`` decodes it
+    back into a lone-surrogate ``str``. Printing that string to a strict UTF-8
+    stream (rich or ``typer.echo``) raises ``UnicodeEncodeError`` after the
+    report was computed, exiting 1 with a traceback (and zero bytes in
+    ``--json`` mode) — indistinguishable from the documented "quarantined"
+    exit code. Escaping the surrogate at output keeps every render path safe
+    without touching the persisted trace (v0.11 fix:
+    ``fix-surrogate-label-report-crash``).
+    """
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _headline_text(report: QuarantineReport) -> Text:
     """The colour-coded one-liner the demo screenshot is built around."""
     if not report.total_actions:
@@ -89,11 +105,11 @@ def _quarantine_table(report: QuarantineReport) -> Table:
     for i, action in enumerate(report.quarantine, start=1):
         table.add_row(
             str(i),
-            action.id,
-            action.name,
+            _safe_text(action.id),
+            _safe_text(action.name),
             str(action.hops),
-            ", ".join(action.reached_by) or "—",
-            "; ".join(action.reasons) or "—",
+            _safe_text(", ".join(action.reached_by)) or "—",
+            _safe_text("; ".join(action.reasons)) or "—",
         )
     return table
 
@@ -116,10 +132,10 @@ def _influenced_table(report: QuarantineReport) -> Optional[Table]:
     table.add_column("tainted by", style="yellow")
     for action in influenced:
         table.add_row(
-            action.id,
-            action.name,
+            _safe_text(action.id),
+            _safe_text(action.name),
             str(action.hops),
-            ", ".join(action.reached_by) or "—",
+            _safe_text(", ".join(action.reached_by)) or "—",
         )
     return table
 
@@ -130,10 +146,16 @@ def render_report(report: QuarantineReport, *, target: Console | None = None) ->
     out.print()
     out.print(Panel(_headline_text(report), border_style="red", expand=False))
 
+    if report.total_actions == 0:
+        # No evidence, no verdict: do not follow "No recorded actions" with the
+        # green "nothing to quarantine" line (v0.11 fix:
+        # fix-empty-trace-library-all-clear).
+        return
+
     if report.sources:
         out.print(
             Text("Untrusted sources: ", style="bold")
-            + Text(", ".join(report.sources), style="red")
+            + Text(_safe_text(", ".join(report.sources)), style="red")
         )
 
     if report.quarantine:
@@ -156,7 +178,7 @@ def render_report(report: QuarantineReport, *, target: Console | None = None) ->
         out.print()
         out.print(
             Text(f"Proven clean ({report.clean_count}): ", style="bold green")
-            + Text(", ".join(report.clean_ids), style="green dim")
+            + Text(_safe_text(", ".join(report.clean_ids)), style="green dim")
         )
 
 
@@ -184,10 +206,10 @@ def render_graph(graph: TaintGraph, *, target: Console | None = None) -> None:
         taint_cell = Text("● tainted", style="bold red") if tainted else Text("clean", style="green")
         effect_cell = Text("✓", style="red") if call.side_effect else Text("—", style="dim")
         table.add_row(
-            Text(call.id, style="red" if tainted else "default"),
-            call.name,
+            Text(_safe_text(call.id), style="red" if tainted else "default"),
+            _safe_text(call.name),
             effect_cell,
-            ", ".join(edge_index.get(call.id, [])) or "—",
+            _safe_text(", ".join(edge_index.get(call.id, []))) or "—",
             taint_cell,
         )
     out.print(table)
@@ -298,11 +320,20 @@ def report(
     try:
         result = _qfs(graph, source) if source else _blast(graph)
     except ValueError as exc:
-        err_console.print(Text(str(exc), style="bold red"))
+        err_console.print(Text(_safe_text(str(exc)), style="bold red"))
         raise typer.Exit(code=2)
 
     if as_json:
-        typer.echo(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        payload = json.dumps(result.to_dict(), ensure_ascii=False, indent=2)
+        try:
+            payload.encode("utf-8")
+        except UnicodeEncodeError:
+            # A lone surrogate in a label reason/source id cannot be emitted as
+            # raw UTF-8; fall back to ASCII escapes so --json still prints a
+            # complete, parseable document (v0.11 fix:
+            # fix-surrogate-label-report-crash).
+            payload = json.dumps(result.to_dict(), ensure_ascii=True, indent=2)
+        typer.echo(payload)
         raise typer.Exit(code=0)
 
     if show_graph:

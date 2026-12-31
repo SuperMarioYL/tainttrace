@@ -6,11 +6,90 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.11.0] - 2027-01-01
 
-Version bump over v0.10.0. All five hand-maintained release surfaces now read
-`0.11.0` — `VERSION`, pyproject `[project] version`,
-`tainttrace.__version__`, `web/site.json` `meta.content_version` (plus its
-footer tag) and `docs/demo-results.json` `version` — so
-`tests/test_v080.py::test_version_lockstep` stays green.
+Fix-only bump over v0.10.0. Six reproduced bug-hunt fixes across edge
+inference, append-mode recording, trace persistence, trace validation and the
+report layer; no new product features, no new deps. The two that matter most
+are a high-severity append-mode defect that made the shipped loader reject the
+tool's own trace and an unwritable trace that raised out of `@tracked` after
+the tool had already run.
+
+### Fixed
+- **a short common result string no longer fabricates a value-reuse edge**
+  (`fix-inferred-value-edge-short-string-match`, MEDIUM). `infer_value_edges`
+  stringified each recorded result and added an edge whenever the produced text
+  was a *substring* of a later call's flattened argument text. A tainted result
+  that is a short common string (`"ok"`) matched an unrelated clean call's
+  arguments (`"token.txt"` contains `"ok"`), adding a fabricated data edge that
+  re-propagated the taint and quarantined a clean side-effecting write
+  (`quarantine_count=1`, `clean_count=0`). Reproduced: a tainted `process`
+  returning `"ok"`, then a clean `write_file("token.txt", "clean body")`, was
+  wrongly quarantined with `hops=1`. The heuristic now collects each argument
+  value recursively (walking containers with a path-scoped cycle guard) and
+  compares by exact equality, so only a real value reuse adds an edge. Explicit
+  `depends_on` edges, exact value-reuse edges and the v0.8 singleton-result
+  skip are unchanged. `src/tainttrace/graph.py`.
+- **append mode mints unique call ids and creates the trace directory**
+  (`fix-append-mode-call-id-collision`, HIGH). `Tracker(reset=False)` reset its
+  id counter to 0 and skipped the parent-directory `mkdir`, so appending a run
+  that reused a tool name wrote duplicate ids — which `TaintGraph._by_id`
+  rejects with `Duplicate ToolCall id`, making `tainttrace report` reject the
+  tool's own trace as malformed (exit 2) — and `Tracker(path=<newdir>/run.jsonl,
+  reset=False)` constructed and then raised `FileNotFoundError` on the first
+  record after the tool had run. The counter is now seeded above the highest
+  numeric id suffix already in the file and the parent directory is created
+  regardless of `reset`. `reset=True` still truncates. `src/tainttrace/tracker.py`.
+- **a trace persistence failure no longer escapes `@tracked`**
+  (`fix-record-persistence-failure-isolation`, HIGH). `Tracker.record` appended
+  the call to memory and then wrote the row unguarded, so an `OSError` (e.g. a
+  read-only trace) propagated through `@tracked`: a successful tool raised
+  `PermissionError` after its side effect landed, a failing tool's original
+  exception was replaced by the persistence error, and `tracker.calls` counted
+  a call whose row never reached disk. The row is now persisted *before* it is
+  appended to `calls`, and an `OSError` is retained on
+  `Tracker.persistence_error` instead of raising; the wrappers also guarantee a
+  failing tool's original exception is re-raised even if recording fails.
+  `src/tainttrace/tracker.py`, `src/tainttrace/wrap.py`.
+- **falsy non-list label fields are rejected as malformed**
+  (`fix-falsy-nonlist-label-fields`, MEDIUM). `_label_array_detail` began with
+  `if not labels: return None` and `_labels_from_json` with `if not raw`, so
+  `""`, `0`, `false` and `{}` in `in_labels`/`source_labels`/`out_labels` were
+  accepted as "no labels" — silently clearing taint to an all-clear (exit 0)
+  while a truthy malformed value like `"web:x"` correctly exited 2. Only
+  `None`/absent or a real list is valid now; a falsy non-list raises the same
+  clean "Trace malformed" file:line error and exit 2 (and `ValueError` from
+  `call_from_json`). `src/tainttrace/tracker.py`.
+- **a zero-action trace is not clean through the library report layer**
+  (`fix-empty-trace-library-all-clear`, HIGH). The v0.10 empty-trace guard
+  existed only in `cli.report`, while `QuarantineReport.is_clean` returned
+  `tainted_count == 0` (true for `total_actions == 0`), `headline()` emitted
+  `0 of 0 actions tainted, 0 proven clean`, and `render_report` printed the
+  green "nothing to quarantine" line — so any CI or incident script using
+  `load_report()` / `Tracker.blast_radius()` / `is_clean` saw a crashed or
+  un-instrumented run as clean. `is_clean` is now false when no actions were
+  recorded, `headline()` states "No recorded actions — nothing to analyze", and
+  `render_report` returns after that headline without the green line. The
+  CLI's exit-2 path and the one-call clean / tainted controls are unchanged.
+  `src/tainttrace/quarantine.py`, `src/tainttrace/cli.py`.
+- **a lone surrogate in a label no longer crashes report output**
+  (`fix-surrogate-label-report-crash`, MEDIUM). `Tracker.record` escapes a lone
+  surrogate in the JSONL as `\udcff`, and `json.loads` decodes it back into a
+  lone-surrogate `str`. `report --json` (which used `ensure_ascii=False`) and
+  the rich text tables then raised an uncaught `UnicodeEncodeError` while
+  writing UTF-8: `--json` emitted zero bytes, text mode printed partial output
+  plus a traceback, and both exited 1 — indistinguishable from the documented
+  "quarantined" code. Report output now escapes lone surrogates at render time
+  (`--json` falls back to ASCII-escaped JSON, rich cells are escaped), so both
+  modes print the complete report with the documented exit codes. The persisted
+  trace and its `json.loads` round-trip are unchanged. `src/tainttrace/cli.py`.
+
+All five hand-maintained release surfaces read `0.11.0` — `VERSION`, pyproject
+`[project] version`, `tainttrace.__version__`, `web/site.json`
+`meta.content_version` (plus its footer tag) and `docs/demo-results.json`
+`version` — and the recorded `src/tainttrace/cli.py` digest in
+`docs/demo-results.json` was refreshed after re-running both recorded commands
+and confirming their output is byte-identical. `tests/test_v080.py::test_version_lockstep`
+keeps all five surfaces in step; the v0.11 regression tests live in
+`tests/test_v110.py`.
 
 ## [0.10.0] - 2026-11-26
 
