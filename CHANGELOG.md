@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2027-01-01
+
+Version bump over v0.10.0. All five hand-maintained release surfaces now read
+`0.11.0` — `VERSION`, pyproject `[project] version`,
+`tainttrace.__version__`, `web/site.json` `meta.content_version` (plus its
+footer tag) and `docs/demo-results.json` `version` — so
+`tests/test_v080.py::test_version_lockstep` stays green.
+
 ## [0.10.0] - 2026-11-26
 
 Fix-only bump over v0.9.0. Four reproduced bug-hunt fixes on the recording and
