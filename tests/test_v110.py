@@ -1,4 +1,4 @@
-"""v0.11.0 milestones — fix-inferred-value-edge-short-string-match.
+"""v0.11.0 milestones.
 
 Covers:
   - fix-inferred-value-edge-short-string-match (MEDIUM): ``infer_value_edges``
@@ -9,11 +9,27 @@ Covers:
     adding a fabricated data edge that re-propagated the taint and quarantined
     a clean side-effecting write. The fix compares each recursively collected
     individual argument value to the recorded result by exact equality.
+  - fix-append-mode-call-id-collision (HIGH): ``Tracker(reset=False)`` reset the
+    id counter to 0 and skipped the parent-directory mkdir, so appending a run
+    that reused a tool name wrote duplicate ids (rejected by the loader as
+    malformed) and a new trace directory failed on the first record.
+  - fix-record-persistence-failure-isolation (HIGH): an ``OSError`` writing the
+    trace escaped ``@tracked`` after the tool had already run, masking the
+    tool's return value or original exception and leaving in-memory calls
+    disagreeing with the rows on disk.
+  - fix-falsy-nonlist-label-fields (MEDIUM): ``""``/``0``/``False``/``{}`` in a
+    label field was treated as "no labels" (silent all-clear) instead of
+    malformed, while truthy malformed values exited 2.
+  - fix-empty-trace-library-all-clear (HIGH): the shared report layer reported
+    a zero-action trace as ``is_clean`` with a "0 of 0 actions tainted" headline
+    even though the CLI rejected it, so library/CI consumers saw a crashed run
+    as clean.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -25,6 +41,7 @@ from tainttrace import (
     ToolCall,
     Tracker,
     blast_radius,
+    load_report,
     reset_run,
     taint,
     taint_source,
@@ -32,6 +49,11 @@ from tainttrace import (
     use_recorder,
 )
 from tainttrace.cli import app
+from tainttrace.tracker import (
+    _labels_from_json,
+    call_from_json,
+    load_graph,
+)
 
 runner = CliRunner()
 
@@ -270,3 +292,418 @@ def test_cyclic_argument_values_terminate():
     ).infer_value_edges()
 
     assert ("a", "b") not in {(e.src, e.dst) for e in g.edges()}
+
+
+# --------------------------------------------------------------------------- #
+# fix-append-mode-call-id-collision
+# --------------------------------------------------------------------------- #
+
+
+def test_append_mode_mints_unique_ids_and_combined_report_quarantines(
+    tmp_path: Path,
+):
+    """Two runs appended to one trace must get distinct ids and load together."""
+    trace = tmp_path / "run.jsonl"
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    first = Tracker(path=trace)
+    first.activate()
+    try:
+        write_file("notes.md", taint_source("poisoned", source_id="web:x"))
+    finally:
+        first.deactivate()
+
+    second = Tracker(path=trace, reset=False)
+    second.activate()
+    try:
+        write_file("clean.txt", "clean body")
+    finally:
+        second.deactivate()
+
+    rows = [
+        json.loads(line)
+        for line in trace.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [row["id"] for row in rows] == ["write_file-1", "write_file-2"]
+
+    graph = load_graph(trace)
+    assert [c.id for c in graph.calls] == ["write_file-1", "write_file-2"]
+
+    report = load_report(trace)
+    assert report.total_actions == 2
+    assert report.quarantine_count == 1
+    assert [a.id for a in report.quarantine] == ["write_file-1"]
+
+    result = runner.invoke(app, ["report", "--trace", str(trace), "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["total_actions"] == 2
+    assert data["quarantine_count"] == 1
+    assert data["quarantine"][0]["id"] == "write_file-1"
+
+    text_result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert text_result.exit_code == 1, text_result.output
+    assert "1 of 2 actions tainted" in text_result.output
+    assert "write_file-1" in text_result.output
+
+
+def test_reset_true_on_second_tracker_still_truncates(tmp_path: Path):
+    """Control: the default reset=True run still starts a fresh trace."""
+    trace = tmp_path / "run.jsonl"
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    first = Tracker(path=trace)
+    first.activate()
+    try:
+        write_file("notes.md", "body")
+    finally:
+        first.deactivate()
+
+    second = Tracker(path=trace)
+    second.activate()
+    try:
+        write_file("notes.md", "body")
+    finally:
+        second.deactivate()
+
+    rows = [
+        line
+        for line in trace.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1
+    graph = load_graph(trace)
+    assert [c.id for c in graph.calls] == ["write_file-1"]
+
+
+def test_append_mode_distinct_tool_names_still_load(tmp_path: Path):
+    """Control: reset=False with distinct tool names still loads both calls."""
+    trace = tmp_path / "run.jsonl"
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    @tracked
+    def read_file(path):
+        return "contents"
+
+    first = Tracker(path=trace)
+    first.activate()
+    try:
+        write_file("notes.md", "body")
+    finally:
+        first.deactivate()
+
+    second = Tracker(path=trace, reset=False)
+    second.activate()
+    try:
+        read_file("notes.md")
+    finally:
+        second.deactivate()
+
+    graph = load_graph(trace)
+    assert [c.id for c in graph.calls] == ["write_file-1", "read_file-2"]
+
+
+def test_append_mode_creates_missing_parent_directory(tmp_path: Path):
+    """Tracker(path=<newdir>/run.jsonl, reset=False) must mkdir before writing."""
+    trace = tmp_path / "nested" / "deeper" / "run.jsonl"
+    tracker = Tracker(path=trace, reset=False)
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    tracker.activate()
+    try:
+        assert write_file("notes.md", "body") == "wrote notes.md"
+    finally:
+        tracker.deactivate()
+
+    assert trace.exists()
+    rows = [
+        line
+        for line in trace.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1
+
+
+# --------------------------------------------------------------------------- #
+# fix-record-persistence-failure-isolation
+# --------------------------------------------------------------------------- #
+
+
+def test_unwritable_trace_does_not_escape_a_successful_tool(tmp_path: Path):
+    """A read-only trace must not raise PermissionError out of @tracked."""
+    trace = tmp_path / "run.jsonl"
+    tracker = Tracker(path=trace)
+
+    @tracked
+    def read_file(path):
+        return "contents"
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    tracker.activate()
+    try:
+        read_file("notes.md")  # priming call: one row on disk
+    finally:
+        tracker.deactivate()
+
+    trace.chmod(0o444)
+    try:
+        if os.access(trace, os.W_OK):  # pragma: no cover - e.g. running as root
+            pytest.skip("cannot make the trace read-only in this environment")
+        tracker.activate()
+        try:
+            result = write_file("notes.md", "clean body")
+        finally:
+            tracker.deactivate()
+    finally:
+        trace.chmod(0o644)  # let tmp_path cleanup remove the file
+
+    assert result == "wrote notes.md"
+    rows = [
+        line
+        for line in trace.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1, "the unwritable row must not appear on disk"
+    assert len(tracker.calls) == 1, "in-memory calls must match rows on disk"
+    assert isinstance(tracker.persistence_error, OSError)
+
+
+def test_unwritable_trace_preserves_the_tools_original_exception(tmp_path: Path):
+    """A raising tool must surface its original exception, not PermissionError."""
+    trace = tmp_path / "run.jsonl"
+    tracker = Tracker(path=trace)
+
+    @tracked
+    def read_file(path):
+        return "contents"
+
+    @tracked(side_effect=True)
+    def write_file(path):
+        raise ValueError("original failure")
+
+    tracker.activate()
+    try:
+        read_file("notes.md")  # priming call: one row on disk
+    finally:
+        tracker.deactivate()
+
+    trace.chmod(0o444)
+    try:
+        if os.access(trace, os.W_OK):  # pragma: no cover - e.g. running as root
+            pytest.skip("cannot make the trace read-only in this environment")
+        tracker.activate()
+        try:
+            with pytest.raises(ValueError, match="original failure"):
+                write_file("notes.md")
+        finally:
+            tracker.deactivate()
+    finally:
+        trace.chmod(0o644)
+
+    assert len(tracker.calls) == 1
+    assert isinstance(tracker.persistence_error, OSError)
+
+
+def test_writable_trace_records_success_and_failure_unchanged(tmp_path: Path):
+    """Control: with a writable trace the v0.6/v0.10 behavior is unchanged."""
+    trace = tmp_path / "run.jsonl"
+    tracker = Tracker(path=trace)
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    @tracked(side_effect=True)
+    def explode(path):
+        raise ValueError("original failure")
+
+    tracker.activate()
+    try:
+        assert write_file("notes.md", "clean body") == "wrote notes.md"
+        with pytest.raises(ValueError, match="original failure"):
+            explode("notes.md")
+    finally:
+        tracker.deactivate()
+
+    rows = [
+        line
+        for line in trace.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 2
+    assert len(tracker.calls) == 2
+    assert tracker.persistence_error is None
+
+
+# --------------------------------------------------------------------------- #
+# fix-falsy-nonlist-label-fields
+# --------------------------------------------------------------------------- #
+
+
+def _label_row(field: str, value) -> str:
+    """One tainted side-effecting row with ``field`` overridden to ``value``."""
+    row = {
+        "id": "w",
+        "name": "write_file",
+        "args": {"arg0": "notes.md"},
+        "result": "wrote notes.md",
+        "in_labels": [
+            {"source_id": "web:x", "origin": "untrusted", "reason": "poisoned"}
+        ],
+        "source_labels": [],
+        "out_labels": [
+            {"source_id": "web:x", "origin": "untrusted", "reason": "poisoned"}
+        ],
+        "depends_on": [],
+        "side_effect": True,
+        "ts": None,
+    }
+    row[field] = value
+    return json.dumps(row)
+
+
+@pytest.mark.parametrize("field", ["in_labels", "source_labels", "out_labels"])
+@pytest.mark.parametrize("bad", ["", 0, False, {}])
+def test_falsy_nonlist_label_fields_are_malformed(tmp_path: Path, field, bad):
+    """``""``/``0``/``False``/``{}`` is malformed, not 'no labels'."""
+    trace = tmp_path / "bad.jsonl"
+    trace.write_text(_label_row(field, bad) + "\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert result.exit_code == 2, result.output
+    assert "trace malformed" in result.output.lower()
+    assert "traceback" not in result.output.lower()
+    assert f"{trace}:1:" in result.output
+    assert f"field '{field}'" in result.output
+
+    json_result = runner.invoke(app, ["report", "--trace", str(trace), "--json"])
+    assert json_result.exit_code == 2, json_result.output
+    assert "tainted_count" not in json_result.output
+
+    with pytest.raises(ValueError):
+        call_from_json(json.loads(_label_row(field, bad)))
+
+
+@pytest.mark.parametrize("bad", ["", 0, False, {}])
+def test_labels_from_json_rejects_falsy_nonlist(bad):
+    """Direct callers get ValueError for every falsy non-list label field."""
+    with pytest.raises(ValueError):
+        _labels_from_json(bad)
+
+
+@pytest.mark.parametrize("field", ["in_labels", "source_labels", "out_labels"])
+@pytest.mark.parametrize("value", [[], None])
+def test_empty_list_and_null_label_fields_remain_valid(tmp_path: Path, field, value):
+    """``[]`` and ``null`` still mean 'no labels' (no malformed error)."""
+    row = json.loads(_label_row(field, value))
+    call = call_from_json(row)
+    assert call.id == "w"
+
+    trace = tmp_path / "ok.jsonl"
+    trace.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert result.exit_code in (0, 1), result.output
+    assert "trace malformed" not in result.output.lower()
+
+
+@pytest.mark.parametrize("field", ["in_labels", "source_labels", "out_labels"])
+def test_nonempty_malformed_label_field_still_rejected(tmp_path: Path, field):
+    """A truthy non-list label field keeps its existing malformed rejection."""
+    trace = tmp_path / "bad.jsonl"
+    trace.write_text(_label_row(field, "web:x") + "\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert result.exit_code == 2, result.output
+    assert "trace malformed" in result.output.lower()
+
+    with pytest.raises(ValueError):
+        call_from_json(json.loads(_label_row(field, "web:x")))
+
+
+# --------------------------------------------------------------------------- #
+# fix-empty-trace-library-all-clear
+# --------------------------------------------------------------------------- #
+
+
+def test_empty_trace_library_report_is_not_clean(tmp_path: Path):
+    """A zero-action report is not an all-clear through the library layer."""
+    for name, content in (("empty.jsonl", ""), ("blank.jsonl", "\n\n   \n")):
+        trace = tmp_path / name
+        trace.write_text(content, encoding="utf-8")
+
+        report = load_report(trace)
+        assert report.total_actions == 0
+        assert report.is_clean is False
+        assert "0 of 0" not in report.headline()
+        assert "0 of 0" not in report.to_dict()["headline"]
+        assert blast_radius(load_graph(trace)).is_clean is False
+
+    empty_report = Tracker().blast_radius()
+    assert empty_report.total_actions == 0
+    assert empty_report.is_clean is False
+    assert "0 of 0" not in empty_report.headline()
+
+
+def test_one_clean_call_library_report_stays_clean(tmp_path: Path):
+    """Control: a recorded clean call still reports an all-clear."""
+    trace = tmp_path / "clean.jsonl"
+    tracker = Tracker(path=trace)
+
+    @tracked
+    def read_file(path):
+        return "contents"
+
+    tracker.activate()
+    try:
+        read_file("notes.md")
+    finally:
+        tracker.deactivate()
+
+    report = load_report(trace)
+    assert report.total_actions == 1
+    assert report.is_clean is True
+    assert report.headline() == "0 of 1 actions tainted, 1 proven clean"
+    assert report.to_dict()["headline"] == report.headline()
+
+    result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert result.exit_code == 0, result.output
+    assert "all clear" in result.output.lower()
+
+
+def test_tainted_trace_library_report_is_not_clean(tmp_path: Path):
+    """Control: a tainted side-effecting call keeps is_clean False, exit 1."""
+    trace = tmp_path / "tainted.jsonl"
+    tracker = Tracker(path=trace)
+
+    @tracked(side_effect=True)
+    def write_file(path, body):
+        return "wrote " + path
+
+    tracker.activate()
+    try:
+        write_file("notes.md", taint_source("poisoned", source_id="web:x"))
+    finally:
+        tracker.deactivate()
+
+    report = load_report(trace)
+    assert report.is_clean is False
+    assert report.quarantine_count == 1
+
+    result = runner.invoke(app, ["report", "--trace", str(trace)])
+    assert result.exit_code == 1, result.output

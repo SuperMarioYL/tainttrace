@@ -492,17 +492,24 @@ def tracked(
                     # dropped it from the trace entirely (v0.10 fix:
                     # fix-cancelled-call-not-recorded).
                     out_labels = propagate(in_labels)
-                    _record_tracked_call(
-                        get_recorder(),
-                        tool_name,
-                        args,
-                        kwargs,
-                        in_labels,
-                        out_labels,
-                        effect,
-                        result=None,
-                        error={"type": type(exc).__name__, "message": str(exc)},
-                    )
+                    try:
+                        _record_tracked_call(
+                            get_recorder(),
+                            tool_name,
+                            args,
+                            kwargs,
+                            in_labels,
+                            out_labels,
+                            effect,
+                            result=None,
+                            error={"type": type(exc).__name__, "message": str(exc)},
+                        )
+                    except Exception:
+                        # A recording failure must not mask the tool's original
+                        # failure: the agent loop needs the exception the tool
+                        # actually raised (v0.11 fix:
+                        # fix-record-persistence-failure-isolation).
+                        pass
                     raise
 
                 out_labels = propagate(in_labels)
@@ -537,17 +544,24 @@ def tracked(
                 # fix-cancelled-call-not-recorded — an interrupted tool is the
                 # same mid-execution abort).
                 out_labels = propagate(in_labels)
-                _record_tracked_call(
-                    get_recorder(),
-                    tool_name,
-                    args,
-                    kwargs,
-                    in_labels,
-                    out_labels,
-                    effect,
-                    result=None,
-                    error={"type": type(exc).__name__, "message": str(exc)},
-                )
+                try:
+                    _record_tracked_call(
+                        get_recorder(),
+                        tool_name,
+                        args,
+                        kwargs,
+                        in_labels,
+                        out_labels,
+                        effect,
+                        result=None,
+                        error={"type": type(exc).__name__, "message": str(exc)},
+                    )
+                except Exception:
+                    # A recording failure must not mask the tool's original
+                    # failure: the agent loop needs the exception the tool
+                    # actually raised (v0.11 fix:
+                    # fix-record-persistence-failure-isolation).
+                    pass
                 raise
 
             # The result inherits the taint of its inputs (propagation rule). We

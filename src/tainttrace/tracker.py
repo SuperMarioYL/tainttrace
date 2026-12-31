@@ -26,6 +26,7 @@ the whole post-incident-analysis premise (no DB, per the v0.1 scope).
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterable
@@ -62,8 +63,14 @@ def _labels_from_json(raw: Any) -> TaintSet:
     :func:`_iter_rows` performs the same check during iteration and adds the
     file:line context for the CLI path; this guard is the last line of defence
     for callers that build a row by hand via :func:`call_from_json`.
+
+    Only ``None`` (an absent/``null`` field) or a real list means "no labels"
+    or a label list: a falsy non-list such as ``""``, ``0``, ``False`` or ``{}``
+    is malformed rather than empty. Treating it as empty silently cleared a
+    row's taint to an all-clear while the truthy malformed value was rejected
+    (v0.11 fix: ``fix-falsy-nonlist-label-fields``).
     """
-    if not raw:
+    if raw is None:
         return frozenset()
     if not isinstance(raw, list):
         raise ValueError(
@@ -92,10 +99,12 @@ def _label_array_detail(labels: Any, field: str) -> str | None:
     array is rejected during iteration — with file:line via :func:`_iter_rows` —
     instead of raising an uncaught ``TypeError``/``KeyError`` later in
     :func:`call_from_json` (v0.4 fix: ``fix-trace-nested-label-shape-crash``).
-    Returns ``None`` for an absent/empty label field (no labels is not
-    malformed).
+    Only ``None`` (absent/``null``) or a list is valid: an empty list still
+    means "no labels", but a falsy non-list (``""``, ``0``, ``False``, ``{}``)
+    is malformed rather than empty (v0.11 fix:
+    ``fix-falsy-nonlist-label-fields``).
     """
-    if not labels:
+    if labels is None:
         return None
     if not isinstance(labels, list):
         return f"field '{field}' must be a list of label objects"
@@ -239,6 +248,40 @@ def call_from_json(row: dict[str, Any]) -> ToolCall:
 # --------------------------------------------------------------------------- #
 
 
+_ID_SUFFIX_RE = re.compile(r"-(\d+)$")
+
+
+def _max_existing_id_suffix(path: Path) -> int:
+    """Highest numeric call-id suffix already present in a trace file.
+
+    Used to seed the id counter when appending (``reset=False``) so a new run
+    does not mint an id that collides with a row already in the file. Such a
+    duplicate made :class:`TaintGraph` reject the tool's own trace as malformed
+    (v0.11 fix: ``fix-append-mode-call-id-collision``).
+    """
+    if not path.exists():
+        return 0
+    highest = 0
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            call_id = row.get("id")
+            if not isinstance(call_id, str):
+                continue
+            match = _ID_SUFFIX_RE.search(call_id)
+            if match:
+                highest = max(highest, int(match.group(1)))
+    return highest
+
+
 class Tracker:
     """Top-level recorder + analysis facade.
 
@@ -254,7 +297,10 @@ class Tracker:
         ``tainttrace report --trace <path>``.
     reset:
         Truncate the trace file on construction (default ``True``) so each run
-        starts clean instead of appending to a previous run.
+        starts clean instead of appending to a previous run. With ``reset=False``
+        the trace is appended to and the id counter is seeded above the highest
+        id suffix already in the file, so the new run's ids never collide with
+        existing rows (v0.11 fix: ``fix-append-mode-call-id-collision``).
     """
 
     def __init__(self, path: str | Path | None = None, *, reset: bool = True) -> None:
@@ -263,9 +309,17 @@ class Tracker:
         self._counter = 0
         self._lock = threading.Lock()
         self._previous: _wrap.Recorder | None = None
-        if self.path is not None and reset:
+        #: First trace-persistence failure (``OSError``) seen by :meth:`record`,
+        #: if any. A write failure never escapes ``@tracked``; it is retained
+        #: here so the end of the run can still surface it (v0.11 fix:
+        #: ``fix-record-persistence-failure-isolation``).
+        self.persistence_error: OSError | None = None
+        if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text("", encoding="utf-8")
+            if reset:
+                self.path.write_text("", encoding="utf-8")
+            else:
+                self._counter = _max_existing_id_suffix(self.path)
 
     # ------------------------------------------------------------- Recorder API
 
@@ -281,9 +335,15 @@ class Tracker:
         poisoned payload (v0.10 fix: ``fix-record-lone-surrogate-trace-row``).
         Escaping to ASCII instead keeps the row valid UTF-8 JSONL; the value
         round-trips through ``json.loads`` unchanged.
+
+        The row is persisted *before* it is appended to :attr:`calls`, and an
+        ``OSError`` from the write is retained on :attr:`persistence_error`
+        instead of raising through ``@tracked``: a tool whose side effect
+        already landed must keep its return value / original exception, and
+        the in-memory calls must match the rows actually on disk (v0.11 fix:
+        ``fix-record-persistence-failure-isolation``).
         """
         with self._lock:
-            self.calls.append(call)
             if self.path is not None:
                 row = call_to_json(call)
                 line = json.dumps(row, ensure_ascii=False)
@@ -293,8 +353,14 @@ class Tracker:
                     payload = (json.dumps(row, ensure_ascii=True) + "\n").encode(
                         "utf-8"
                     )
-                with self.path.open("ab") as fh:
-                    fh.write(payload)
+                try:
+                    with self.path.open("ab") as fh:
+                        fh.write(payload)
+                except OSError as exc:
+                    if self.persistence_error is None:
+                        self.persistence_error = exc
+                    return
+            self.calls.append(call)
 
     def next_id(self, name: str) -> str:
         """Mint a unique, readable call id within this run (``write_file-3``)."""

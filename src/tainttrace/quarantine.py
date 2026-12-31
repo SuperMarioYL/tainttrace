@@ -123,14 +123,25 @@ class QuarantineReport(BaseModel):
 
     @property
     def is_clean(self) -> bool:
-        """True if nothing in the run was tainted — the all-clear."""
-        return self.tainted_count == 0
+        """True only if actions were recorded and none of them was tainted.
+
+        A zero-action report is no evidence, not an all-clear: a crashed or
+        un-instrumented run leaves an empty trace, and treating it as clean
+        would report it as safe through :func:`load_report`,
+        :meth:`Tracker.blast_radius` and any CI ``is_clean`` gate (v0.11 fix:
+        ``fix-empty-trace-library-all-clear``).
+        """
+        return self.total_actions > 0 and self.tainted_count == 0
 
     def headline(self) -> str:
         """One-line summary, e.g. ``'4 of 11 actions tainted, 7 proven clean'``.
 
-        This is the sentence the demo screenshot is built around.
+        This is the sentence the demo screenshot is built around. A zero-action
+        report says so instead of printing a misleading all-clear
+        (v0.11 fix: ``fix-empty-trace-library-all-clear``).
         """
+        if self.total_actions == 0:
+            return "No recorded actions — nothing to analyze"
         return (
             f"{self.tainted_count} of {self.total_actions} actions tainted, "
             f"{self.clean_count} proven clean"

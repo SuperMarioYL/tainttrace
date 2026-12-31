@@ -208,10 +208,13 @@ def test_labels_from_json_raises_valueerror_not_typeerror(raw):
 
 
 def test_labels_from_json_accepts_well_formed_and_empty():
-    """Sanity: well-formed and empty/falsy inputs still parse cleanly."""
+    """Sanity: well-formed and empty/null inputs still parse cleanly.
+
+    A falsy non-list value such as ``""`` is malformed rather than empty
+    (v0.11 fix: fix-falsy-nonlist-label-fields); see tests/test_v110.py.
+    """
     assert _labels_from_json(None) == frozenset()
     assert _labels_from_json([]) == frozenset()
-    assert _labels_from_json("") == frozenset()
     labels = _labels_from_json([{"source_id": "web:x", "reason": "p"}])
     assert {lbl.source_id for lbl in labels} == {"web:x"}
 
