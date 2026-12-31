@@ -205,41 +205,42 @@ class TaintGraph(BaseModel):
     # --------------------------------------------------- edge inference (heur)
 
     def infer_value_edges(self) -> "TaintGraph":
-        """Infer edges from value reuse when ``depends_on`` was not recorded.
+        """Infer edges from exact value reuse when ``depends_on`` was not recorded.
 
-        Heuristic for m1: if a later call's args contain a string that appears in
-        an earlier call's result (or vice-versa a recorded result is fed in), add
-        a dependency edge. This lets a scripted agent that did not thread call ids
-        still produce a connected graph for propagation. Explicit ``depends_on``
-        always takes precedence and is never overwritten.
+        Heuristic for m1: if a later call consumes an argument value that is
+        exactly equal to an earlier call's result, add a dependency edge. Each
+        argument is walked recursively (containers the way ``_reprable``
+        serialises them) and compared by exact equality — never by substring
+        containment, so a short common result string like ``"ok"`` cannot
+        match an unrelated argument such as ``"token.txt"`` and fabricate an
+        edge (v0.11 fix: ``fix-inferred-value-edge-short-string-match``).
+        Explicit ``depends_on`` always takes precedence and is never
+        overwritten.
         """
-        # Map a normalised result string -> producing call id, in record order.
-        producers: list[tuple[str, str]] = []
+        # Map each producer call id to its result, in record order.
+        producers: list[tuple[str, Any]] = []
         for call in self.calls:
-            if is_singleton_value(call.result):
+            if is_singleton_value(call.result) or not _has_value_signal(call.result):
                 # A singleton result (None/True/False, a CPython-cached small
-                # int) carries no value-reuse signal: stringifying it
-                # ("True"/"200") and substring-matching later args would add
-                # systematic false edges — every call with a True flag arg
-                # matches a bool result — the same coincidental collision the
-                # taint registry excludes for singletons (v0.8 fix:
-                # fix-registry-singleton-identity-collision). Without this
-                # the edge heuristic re-opened the over-taint the registry
-                # guard closed. Non-scalar and non-cached-scalar results are
-                # unaffected.
+                # int) carries no value-reuse signal: matching it against later
+                # args would add systematic false edges — every call with a
+                # True flag arg matches a bool result — the same coincidental
+                # collision the taint registry excludes for singletons (v0.8
+                # fix: fix-registry-singleton-identity-collision). Empty
+                # results (an empty string or container) are as common as a
+                # bare flag and skipped for the same reason. Non-scalar and
+                # non-cached-scalar results are unaffected.
                 continue
-            text = _stringify(call.result)
-            if text:
-                producers.append((call.id, text))
+            producers.append((call.id, call.result))
 
         for call in self.calls:
-            arg_text = _stringify(call.args)
-            if not arg_text:
+            arg_values = _argument_values(call.args)
+            if not arg_values:
                 continue
             for producer_id, produced in producers:
                 if producer_id == call.id:
                     continue
-                if produced and produced in arg_text:
+                if any(_values_equal(value, produced) for value in arg_values):
                     if producer_id not in call.depends_on:
                         # Only add if this producer comes before the consumer in
                         # record order, to keep the graph acyclic.
@@ -351,26 +352,54 @@ class TaintGraph(BaseModel):
         return len(self.calls)
 
 
-def _stringify(value: Any) -> str:
-    """Best-effort flatten of a value to a string for edge inference.
-
-    Used only by the value-reuse heuristic; never affects label algebra. Falls
-    back to ``str(value)`` and tolerates anything.
-    """
+def _has_value_signal(value: Any) -> bool:
+    """False for empty results that carry no value-reuse signal."""
     if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (int, float, bool)):
-        return str(value)
-    if isinstance(value, dict):
-        return " ".join(_stringify(v) for v in value.values())
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return " ".join(_stringify(v) for v in value)
+        return False
+    if isinstance(value, (str, bytes, list, tuple, dict, set, frozenset)):
+        return len(value) > 0
+    return True
+
+
+def _argument_values(args: dict[str, Any]) -> list[Any]:
+    """Collect the individual values of a call's arguments, recursively.
+
+    Containers are walked the same way ``wrap._reprable`` serialises them
+    (dict values, list/tuple/set/frozenset members) with a current-path
+    ``id()`` cycle guard, so a cyclic hand-built argument terminates instead of
+    raising ``RecursionError``. Each container itself is included alongside its
+    members: passing a whole recorded list/dict result through unchanged is
+    still exact value reuse.
+    """
+    values: list[Any] = []
+    ancestors: set[int] = set()
+    for value in args.values():
+        _collect_values(value, values, ancestors)
+    return values
+
+
+def _collect_values(value: Any, out: list[Any], ancestors: set[int]) -> None:
+    out.append(value)
+    if not isinstance(value, (list, tuple, dict, set, frozenset)):
+        return
+    oid = id(value)
+    if oid in ancestors:
+        return
+    ancestors.add(oid)
     try:
-        return str(value)
+        members = value.values() if isinstance(value, dict) else value
+        for member in members:
+            _collect_values(member, out, ancestors)
+    finally:
+        ancestors.discard(oid)
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    """Exact equality for value-reuse matching, tolerating exotic operands."""
+    try:
+        return bool(a == b)
     except Exception:  # pragma: no cover - defensive
-        return ""
+        return False
 
 
 __all__ = [
