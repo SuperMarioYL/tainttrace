@@ -62,8 +62,8 @@
         "en": "Inspect propagation"
       },
       "body": {
-        "zh": "依赖图保留标签能到达的动作。",
-        "en": "The dependency graph retains actions reached by labels."
+        "zh": "依赖图保留标签能到达的动作；推断的复用边按参数精确值匹配，短字符串不会误连。",
+        "en": "The dependency graph retains actions reached by labels; inferred reuse edges match exact argument values, so short strings cannot create false links."
       }
     },
     {
@@ -82,8 +82,8 @@
         "en": "No lost trace rows"
       },
       "body": {
-        "zh": "被取消的调用与非 UTF-8 载荷仍会落盘；空轨迹按错误退出，不会报成全清。",
-        "en": "Cancelled calls and non-UTF-8 payloads still reach the trace; an empty trace exits as an error, never as an all-clear."
+        "zh": "被取消的调用与非 UTF-8 载荷仍会落盘；追加模式生成唯一 ID 并自动建目录，写入失败不打断工具，空轨迹按错误退出。",
+        "en": "Cancelled calls and non-UTF-8 payloads still reach the trace; append mode mints unique ids and creates the directory, persistence failures do not break the tool, and an empty trace exits as an error."
       }
     }
   ],
@@ -183,8 +183,28 @@
           "en": "An empty trace is not an all-clear"
         },
         "body": {
-          "zh": "没有记录到任何动作时，report 以退出码 2 报错；只有记录到的动作全部干净才显示 All clear。",
-          "en": "With no recorded actions, report exits 2 instead of printing All clear; that verdict needs recorded actions to be clean."
+          "zh": "没有记录到任何动作时，report 以退出码 2 报错，库的 is_clean 也为 false；只有记录到的动作全部干净才显示 All clear。",
+          "en": "With no recorded actions, report exits 2 and the library's is_clean is false; an all-clear needs recorded actions to be clean."
+        }
+      },
+      {
+        "title": {
+          "zh": "损坏轨迹直接报错",
+          "en": "Malformed traces fail loudly"
+        },
+        "body": {
+          "zh": "标签字段为假值但不是列表、或轨迹行损坏时，report 以退出码 2 报错，不会静默清空标签；--strict 可查看原始行。",
+          "en": "Falsy non-list label fields or malformed rows make report exit 2 instead of silently clearing labels; --strict shows the raw line."
+        }
+      },
+      {
+        "title": {
+          "zh": "报告输出保持完整",
+          "en": "Report output stays complete"
+        },
+        "body": {
+          "zh": "标签含孤立代理字符时，文本与 --json 输出转义后完整打印，并保留文档化退出码。",
+          "en": "When a label carries a lone surrogate, text and --json output escape it and print the complete report with the documented exit codes."
         }
       }
     ]
